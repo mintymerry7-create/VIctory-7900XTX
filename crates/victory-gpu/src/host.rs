@@ -8751,6 +8751,14 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// Presenting through AMD's frame generation swap chain
+    /// (`VICTORY_FRAMEGEN=1`, [`crate::ffx`]).
+    framegen: bool,
+    /// With it, the interface plane drawn alone ([`framegen_ui`]): not
+    /// with cool_fox's composer, which composes both planes into the image
+    /// (the interface is then interpolated with the rest).
+    #[allow(dead_code)]
+    ui: Option<ID3D12Resource>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9203,6 +9211,10 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    if p.framegen {
+                        crate::ffx::framegen_display(width, height, format.0);
+                        p.ui = None;
+                    }
                     tracing::info!(
                         width,
                         height,
@@ -9260,6 +9272,9 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // The interface plane frame generation would compose alone: none
+            // with cool_fox's composer ([`Presenter::ui`]).
+            let ui: Option<ID3D12Resource> = None;
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
@@ -9411,7 +9426,15 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            if p.framegen {
+                // No interface plane alone ([`Presenter::ui`]): premultiplied
+                // is moot.
+                crate::ffx::framegen_before_present(ui.as_ref(), true);
+            }
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if p.framegen {
+                crate::ffx::framegen_after_present(p.swap_chain.GetLastPresentCount().ok());
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9451,9 +9474,20 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let framegen = if crate::ffx::framegen_on() {
+                crate::ffx::framegen_swap_chain(hwnd, &desc, &factory, &self.queue)
+            } else {
+                None
+            };
+            let swap_chain = match &framegen {
+                Some(swap_chain) => {
+                    crate::ffx::framegen_display(width, height, format.0);
+                    swap_chain.clone()
+                }
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -9470,9 +9504,52 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                framegen: framegen.is_some(),
+                ui: None,
             })
         }
     }
+}
+
+/// The interface texture frame generation composes ([`crate::ffx`]): the
+/// window's size and format, in the common state, made once per size.
+fn framegen_ui(
+    host: &Host,
+    ui: &mut Option<ID3D12Resource>,
+    (width, height, format): (u32, u32, DXGI_FORMAT),
+) -> Option<ID3D12Resource> {
+    if ui.is_none() {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width.into(),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        // SAFETY: plain creation of a render target.
+        let made = unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, ui)
+        };
+        if let Err(e) = made {
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| {
+                tracing::warn!(error = %e, "no interface texture for frame generation: the interface is composed into the image");
+            });
+        }
+    }
+    ui.clone()
 }
 
 /// A visible top-level window of this process: the one the title made, if
