@@ -192,6 +192,13 @@ fn sync_aside() -> bool {
 /// leaves it those written since.
 #[cfg(windows)]
 fn sync_early() -> Option<std::time::Duration> {
+    // (`VICTORY_AB` naming `VICTORY_HEAP_SYNC_SOON`: a millisecond and what is
+    // set in turn. Submissions come some 3 ms apart: with 4 the thread
+    // hardly ever makes a round of its own.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_HEAP_SYNC_SOON") == Some(true) {
+        return Some(std::time::Duration::from_millis(1));
+    }
     static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| {
         let ms = std::env::var("VICTORY_HEAP_SYNC_EARLY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4u64);
@@ -266,6 +273,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     use std::sync::atomic::Ordering::Acquire;
                     spin_until(500, || SYNC_COUNTS[0].load(Acquire) != SYNC_COUNTS[1].load(Acquire));
                 }
+                crate::cores::mind_helper_priority();
                 let mut r = rounds();
                 let mut asked = r.0 != r.1;
                 while !asked {

@@ -299,6 +299,7 @@ impl Pool {
             state.running += 1;
             self.busy.store(state.running, std::sync::atomic::Ordering::Release);
             drop(state);
+            crate::cores::mind_helper_priority();
             let working = crate::timeline::span("a landing's job");
             // SAFETY: counted in `running`, so `each` has not returned.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));

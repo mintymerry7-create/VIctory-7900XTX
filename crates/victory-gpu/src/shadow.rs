@@ -1536,6 +1536,7 @@ fn workers() -> &'static Workers {
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    crate::cores::mind_helper_priority();
                     let _working = crate::timeline::span("a job for another thread");
                     job();
                 }

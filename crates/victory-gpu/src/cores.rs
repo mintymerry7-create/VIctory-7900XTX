@@ -173,3 +173,35 @@ mod tests {
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
     }
 }
+
+/// Whether threads of ours whose work the submitting thread waits for run
+/// above the title's threads (`VICTORY_HELPERS_HIGH=0`: at the normal
+/// priority, as before): the refreshes' helpers, the pools of landing and
+/// of the heaps' records, the thread of the heaps' records. The processor is
+/// 80 to 87 % busy in the world (sixteen threads, 146 of the process), the
+/// submitting thread is the frame's (above normal already), and the title's
+/// threads wait for it at presents some 15 ms a frame: what it waits for
+/// is the frame's too.
+fn helpers_high() -> bool {
+    crate::toggled!("VICTORY_HELPERS_HIGH")
+}
+
+/// Gives the calling thread, one of those [`helpers_high`] names, the
+/// priority it says now (once, and again when `VICTORY_AB` changes it).
+pub(crate) fn mind_helper_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    thread_local! {
+        static SET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+    let want = helpers_high();
+    SET.with(|set| {
+        if set.get() != Some(want) {
+            set.set(Some(want));
+            let priority = if want { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        }
+    });
+}

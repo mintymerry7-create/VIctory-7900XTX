@@ -5663,7 +5663,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
+        let mut batch = Batch::sized();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -5737,6 +5737,7 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        batch.note_room();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -7754,7 +7755,7 @@ struct Batch {
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -7807,7 +7808,9 @@ fn refresh_front() -> bool {
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
+    // (Room for as many copies as the last submission's: `Batch::sized`.)
+    let room = BATCH_ROOM[0].load(Ordering::Relaxed);
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(room, Default::default());
     // (Copy, from, to), in the order they come, and the part that gave it to
     // shaders last.
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -7988,7 +7991,33 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+/// The sizes the last submission's [`Batch`] grew to (copies by address,
+/// copies ahead): the next is made with room for as many, not grown to them
+/// one doubling at a time (some 4,100 copies a submission, a dozen
+/// doublings each time: 0.6 ms a frame of the submitting thread rehashing).
+static BATCH_ROOM: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
 impl Batch {
+    /// A batch with room for what the last one held (`VICTORY_BATCH_ROOM=0`:
+    /// empty, as before).
+    fn sized() -> Batch {
+        if !crate::toggled!("VICTORY_BATCH_ROOM") {
+            return Batch::default();
+        }
+        let [index, ahead] = [0, 1].map(|i| BATCH_ROOM[i].load(Ordering::Relaxed));
+        Batch {
+            index: ByCopy::with_capacity_and_hasher(index, Default::default()),
+            ahead: ByCopy::with_capacity_and_hasher(ahead, Default::default()),
+            ..Batch::default()
+        }
+    }
+
+    /// What this batch grew to, for the next ([`Batch::sized`]).
+    fn note_room(&self) {
+        BATCH_ROOM[0].store(self.index.capacity(), Ordering::Relaxed);
+        BATCH_ROOM[1].store(self.ahead.capacity(), Ordering::Relaxed);
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -8066,7 +8095,8 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
+            ByCopy::with_capacity_and_hasher(BATCH_ROOM[0].load(Ordering::Relaxed), Default::default());
         let mut due = Vec::new();
         // (Thousands of steps a submission: grown one by one, the vector was
         // moved a dozen times.)
