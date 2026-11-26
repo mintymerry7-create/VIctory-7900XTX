@@ -1023,6 +1023,8 @@ struct Views {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// Shapes of buffer views without their sizes ([`buffer_words`]).
+    buffer_shapes: Vec<Shape>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1036,6 +1038,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
+    buffer_shapes: Vec::new(),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1049,11 +1052,9 @@ const KIND_SHIFT: u32 = 30;
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
-/// A raw buffer view of placed memory (byte address, read only), named
-/// whole: its address and its number of dwords ([`raw_words`]).
+/// A plain buffer view of placed memory, raw or structured, named whole:
+/// its address, element count and sizeless shape ([`buffer_words`]).
 const RAW: u32 = 3;
-/// Bits of a raw view's dword count in its record (above its 40 address bits).
-const RAW_COUNT_BITS: u32 = 62 - PLACED_ADDRESS_BITS;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
@@ -1127,45 +1128,116 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
-/// The record words that name a raw buffer view of placed memory whole, if
-/// `resource` and `desc` are one in the plain form the title writes (Isaac,
-/// 26.11: the title makes some 100,000 such views a minute, of as many
-/// sizes; as shapes they filled all 4,194,304 after half an hour, and from
-/// then on every one was a table entry kept for the run: 18 million entries,
-/// 9 GB, and the frame from 55 to 140 ms as the PC ran out of memory).
-/// Words that are padding in the host's structures are not looked at.
-/// `VICTORY_RAW_INLINE=0` leaves them shapes.
-fn raw_words(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Option<[u32; 2]> {
+/// A placed view with the words that are padding in the host's structures
+/// cleared: the title leaves whatever was in its memory there (Isaac, 26.11:
+/// words 1 and 13 of the resource, word 3 and the union's unused words of a
+/// shader resource view's description), and every such leftover made one
+/// more shape. Unordered views' descriptions are kept as they are.
+/// `VICTORY_PLAIN_VIEWS=0` keeps every word.
+fn plain(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> ([u32; 14], [u32; 16]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if unordered || !*ON.get_or_init(|| std::env::var_os("VICTORY_RAW_INLINE").is_none_or(|v| v != "0")) {
-        return None;
+    let (mut resource, mut desc) = (*resource, *desc);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLAIN_VIEWS").is_none_or(|v| v != "0")) {
+        return (resource, desc);
     }
-    let count = desc[6];
-    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let plain = resource[0] == 1
-        && resource[2..4] == [0, 0]
-        && resource[4] == count.wrapping_mul(4)
-        && resource[5] == 0
-        && resource[6..13] == [1, 0x0001_0001, 0, 1, 0, 1, 0]
-        && desc[..6] == [0x27, 1, 0x1688, 0, 0, 0]
-        && desc[7..9] == [0, 1]
-        && desc[12..] == [0, 0, 0, 0]
-        && count != 0
-        && count >> RAW_COUNT_BITS == 0
-        && address >> PLACED_ADDRESS_BITS == 0;
-    plain.then(|| kind_words(RAW, u64::from(count) << PLACED_ADDRESS_BITS | address))
+    (resource[1], resource[13]) = (0, 0);
+    if !unordered {
+        desc[3] = 0;
+        // Words of the union (4 to 9) each view dimension uses.
+        let used = match desc[1] {
+            1 => 5,     // buffer: first element (two words), elements, stride, flags
+            2 => 3,     // 1D: most detailed mip, mips, least LOD
+            3 => 5,     // 1D array
+            4 => 4,     // 2D: most detailed mip, mips, plane, least LOD
+            5 => 6,     // 2D array
+            6 => 0,     // 2D multisampled
+            7 => 2,     // 2D multisampled array
+            8 | 9 => 3, // 3D, cube
+            10 => 5,    // cube array
+            11 => 2,    // ray-tracing structure: its address
+            _ => 6,
+        };
+        for w in &mut desc[4 + used..10] {
+            *w = 0;
+        }
+    }
+    (resource, desc)
 }
 
-/// The raw buffer view [`raw_words`] named.
-fn raw_of(i: u32, generation: u32) -> View {
+/// Bits of a buffer view's element count in its record, above its 40 bits
+/// of address; the 6 bits left number its sizeless shape ([`buffer_words`]).
+const BUFFER_COUNT_BITS: u32 = 16;
+const BUFFER_SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS - BUFFER_COUNT_BITS);
+
+/// A plain buffer view of placed memory, raw or structured, without its
+/// size (resource width and element count), with its element count and
+/// address; `None` for any other view.
+fn sizeless(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Option<(Shape, u32, u64)> {
+    if unordered || resource[0] != 1 || desc[1] != 1 || desc[4..6] != [0, 0] {
+        return None;
+    }
+    let element = match (desc[0], desc[7], desc[8]) {
+        (0x27, 0, 1) => 4,
+        (0, stride, 0) if stride != 0 => stride,
+        _ => return None,
+    };
+    let count = desc[6];
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    if count == 0 || count >> BUFFER_COUNT_BITS != 0 || width != u64::from(count) * u64::from(element) {
+        return None;
+    }
+    let (mut resource, mut desc) = (*resource, *desc);
+    (resource[4], resource[5], desc[6]) = (0, 0, 0);
+    let (shape, address) = shape_of(false, &resource, &desc);
+    Some((shape, count, address))
+}
+
+/// The record words that name a plain buffer view of placed memory whole:
+/// its address, its element count and the number of its shape without the
+/// size. The title makes some 100,000 such views a minute, of as many sizes
+/// (Isaac, 26.11): as shapes they filled all 4,194,304 after half an hour,
+/// and from then on each was a table entry kept for the run: 18 million
+/// entries, 9 GB, and frames from 55 to 140 ms as the PC ran out of memory.
+/// `VICTORY_RAW_INLINE=0` leaves them shapes.
+fn buffer_words(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Option<[u32; 2]> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RAW_INLINE").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let (shape, count, address) = sizeless(unordered, resource, desc)?;
+    if address >> PLACED_ADDRESS_BITS != 0 {
+        return None;
+    }
+    let known = views_read().buffer_shapes.iter().position(|s| *s == shape);
+    let at = known.or_else(|| {
+        let mut views = views_write();
+        if let Some(at) = views.buffer_shapes.iter().position(|s| *s == shape) {
+            return Some(at);
+        }
+        (views.buffer_shapes.len() < BUFFER_SHAPES).then(|| {
+            views.buffer_shapes.push(shape);
+            views.buffer_shapes.len() - 1
+        })
+    })? as u64;
+    let payload = (at << BUFFER_COUNT_BITS | u64::from(count)) << PLACED_ADDRESS_BITS | address;
+    Some(kind_words(RAW, payload))
+}
+
+/// The buffer view [`buffer_words`] named.
+fn raw_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-    let count = (payload >> PLACED_ADDRESS_BITS) as u32;
-    let resource = [1, 0, 0, 0, count.wrapping_mul(4), 0, 1, 0x0001_0001, 0, 1, 0, 1, 0, 0];
+    let count = (payload >> PLACED_ADDRESS_BITS) as u32 & ((1 << BUFFER_COUNT_BITS) - 1);
+    let at = (payload >> (PLACED_ADDRESS_BITS + BUFFER_COUNT_BITS)) as usize;
+    let (_, mut resource, rest) = *views_read().buffer_shapes.get(at)?;
     let mut desc = [0u32; 16];
-    desc[..9].copy_from_slice(&[0x27, 1, 0x1688, 0, 0, 0, count, 0, 1]);
+    desc[..10].copy_from_slice(&rest[..10]);
+    desc[12..].copy_from_slice(&rest[10..]);
+    let element = if desc[0] == 0x27 { 4 } else { desc[7] };
+    let width = u64::from(count) * u64::from(element);
+    (resource[4], resource[5], desc[6]) = (width as u32, (width >> 32) as u32, count);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    View::Placed(false, resource, desc)
+    Some(View::Placed(false, resource, desc))
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -1248,7 +1320,8 @@ fn words_for(view: View) -> [u32; 2] {
                 }
             }
             View::Placed(unordered, resource, desc) => {
-                if let Some(words) = raw_words(*unordered, resource, desc) {
+                let (resource, desc) = &plain(*unordered, resource, desc);
+                if let Some(words) = buffer_words(*unordered, resource, desc) {
                     NAMED_WHOLE[1].fetch_add(1, Relaxed);
                     return words;
                 }
@@ -1481,7 +1554,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => views_read().placed_of(i, generation),
-        RAW => Some(raw_of(i, generation)),
+        RAW => raw_of(i, generation),
         _ => None,
     }
 }
@@ -1777,23 +1850,29 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn raw_views_are_named_whole_and_read_back() {
-        let resource = [1, 0x0001_0001, 0, 0, 0x2cb0, 0, 1, 0x0001_0001, 0, 1, 0, 1, 0, 1];
+    fn buffer_views_are_named_whole_and_read_back() {
+        // A raw view with leftovers in its padding, as the title writes them.
+        let resource = [1, 0x0001_0001, 0, 0, 0x2cb0, 0, 1, 0x0001_0001, 0, 1, 0, 1, 0, 0xffff];
         let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&[0x27, 1, 0x1688, 0, 0, 0, 0xb2c, 0, 1, 0xffff]);
+        desc[..10].copy_from_slice(&[0x27, 1, 0x1688, 0x1ae2_80b0, 0, 0, 0xb2c, 0, 1, 0xffff]);
         (desc[10], desc[11]) = (0x1234_5670, 0x7f);
-        let [i, generation] = raw_words(false, &resource, &desc).unwrap();
+        let (r, d) = plain(false, &resource, &desc);
+        let [i, generation] = buffer_words(false, &r, &d).unwrap();
         assert_eq!(generation >> KIND_SHIFT, RAW);
-        let View::Placed(false, r, d) = view_at(i, generation).unwrap() else { panic!() };
-        assert_eq!(r[4], 0x2cb0);
-        assert_eq!(d[6], 0xb2c);
-        assert_eq!((d[10], d[11]), (0x1234_5670, 0x7f));
-        assert_eq!(d[..9], desc[..9]);
-        // Another size, the same kind; a structured view is no raw one.
-        let mut other = desc;
-        other[7] = 16;
-        assert!(raw_words(false, &resource, &other).is_none());
-        assert!(raw_words(true, &resource, &desc).is_none());
+        let View::Placed(false, r2, d2) = view_at(i, generation).unwrap() else { panic!() };
+        assert_eq!((r2, d2), (r, d));
+        assert_eq!((r2[4], d2[6], d2[3], d2[9]), (0x2cb0, 0xb2c, 0, 0));
+        // A structured view of another size has the same sizeless shape.
+        let mut s = d;
+        (s[0], s[7], s[8], s[6]) = (0, 0x18, 0, 0x488);
+        let mut sr = r;
+        sr[4] = 0x488 * 0x18;
+        let [i, generation] = buffer_words(false, &sr, &s).unwrap();
+        assert_eq!(view_at(i, generation), Some(View::Placed(false, sr, s)));
+        // A width that is not the elements' is left to the shapes.
+        sr[4] += 4;
+        assert!(buffer_words(false, &sr, &s).is_none());
+        assert!(buffer_words(true, &r, &d).is_none());
     }
 
     use super::*;
@@ -1983,8 +2062,11 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // Padding words already cleared, as [`plain`] clears them.
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        desc[3] = 0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
