@@ -1478,9 +1478,12 @@ fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     // (200 unless given: 2.2 ms a frame less than none, run ab-spin.)
     let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200));
-    // (`VICTORY_AB` naming it: 200 us and nothing in turn.)
+    // (`VICTORY_AB` naming it: 200 us and nothing in turn; naming
+    // `VICTORY_WIDE_SPIN_LONG`: a millisecond and what is set in turn.)
     #[cfg(feature = "diagnostics")]
     let most = crate::ab::pick("VICTORY_WIDE_SPIN").map_or(most, |on| if on { 200 } else { 0 });
+    #[cfg(feature = "diagnostics")]
+    let most = if crate::ab::pick("VICTORY_WIDE_SPIN_LONG") == Some(true) { 1000 } else { most };
     if most == 0 {
         return;
     }
