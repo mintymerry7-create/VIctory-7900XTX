@@ -75,6 +75,25 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
 
+/// How long a piece given back rests at least, in milliseconds
+/// (`VICTORY_POOL_REST_MS`, [`REST`] unless given). Whatever it is, a piece
+/// is used again only once every submission begun before it came back has
+/// finished: its texture's last reference had gone, so no list recorded
+/// later names it, and what the card was told of it is done. In the world,
+/// while the title streams, two and a half seconds of textures given back
+/// were memory of the card's that nothing could use, and new textures found
+/// no room (run jeu: some 100,000 refusals a minute).
+fn rest() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_POOL_REST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(REST))
+}
+
+/// The newest submission begun, and the newest of which all before it have
+/// finished.
+fn submitted() -> (u64, u64) {
+    crate::host::submissions()
+}
+
 fn now() -> u64 {
     crate::host::now_ms()
 }
@@ -194,7 +213,9 @@ struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back: when they may be used again, the newest
+    /// submission begun when they came back ([`rest`]), the piece.
+    resting: VecDeque<(u64, u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -299,7 +320,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + rest(), submitted().0, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -310,8 +331,10 @@ impl<B: Clone> Pool<B> {
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        let finished = submitted().1;
+        while let Some(&(ready, begun, piece)) = self.resting.front()
             && ready <= now
+            && begun <= finished
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
