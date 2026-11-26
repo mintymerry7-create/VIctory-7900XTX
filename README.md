@@ -2,6 +2,8 @@
 
 **Branch `rdna4-perf`** is a fork of [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), itself a fork of [VIctory](https://github.com/Marvisak/VIctory). It is tuned and measured on an **RX 9060 XT 16 GB + Ryzen 7 7800X3D**.
 
+**⬇ Download the ready-to-run build: [rdna4-v1 release](https://github.com/mintymerry7-create/VIctory-7900XTX/releases/tag/rdna4-v1)** (Windows x64 zip: unzip, set your dump folder in `Play-RDNA4.cmd`, run).
+
 > **No game files here.** You need your own dump of the game. Not affiliated with or endorsed by the game's developer or publisher.
 
 ## Results (RX 9060 XT 16 GB, driver 32.0.32029.2010, Windows 11)
