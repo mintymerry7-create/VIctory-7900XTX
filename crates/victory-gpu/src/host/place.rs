@@ -146,6 +146,8 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
                     (touches(&ranges, at, at + len), 3)
                 }
                 Step::Host(_, (from, to)) => (touches(&ranges, *from, *to), 4),
+                // A movie plane's upload (cool_fox): read like a host step.
+                &Step::Plane((at, len), _) => (touches(&ranges, at, at.saturating_add(len)), 4),
                 _ => (false, 0),
             };
             #[cfg(feature = "diagnostics")]
