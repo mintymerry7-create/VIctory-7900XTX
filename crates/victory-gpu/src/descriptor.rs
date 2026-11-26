@@ -830,6 +830,41 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// [`constant_slot`] for many slots of `buffer` at once: (heap, index, GPU
+/// address, bytes). The heaps' lock is taken once, and each heap looked for
+/// once a run (`card_steps`: 11,000 slots a frame on eight threads, each took
+/// the lock and walked the heaps; `VICTORY_SLOTS_ONCE=0`: one by one, as before).
+#[cfg(windows)]
+pub(crate) fn constant_slots(buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, slots: impl Iterator<Item = (usize, u32, u64, u32)>) {
+    if !crate::toggled!("VICTORY_SLOTS_ONCE") {
+        for (heap, index, gpu, size) in slots {
+            constant_slot(heap, index, buffer, gpu, size);
+        }
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
+    for (heap, index, gpu, size) in slots {
+        let host = match last {
+            Some((at, host)) if at == heap => host,
+            _ => {
+                let host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                    // SAFETY: registered heaps are live (removed when
+                    // dropped, under the lock held here).
+                    unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+                } else {
+                    None
+                };
+                last = Some((heap, host));
+                host
+            }
+        };
+        if let Some(host) = host {
+            host.constant_at(index, buffer, gpu, size);
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {

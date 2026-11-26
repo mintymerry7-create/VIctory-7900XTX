@@ -3111,6 +3111,27 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::keep`] of a resource the caller holds: a reference is made
+    /// only if the slot does not hold that one already.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        // A running submission may still read the old resource through
+        // this slot.
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -3279,8 +3300,15 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
-        // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        // it any more. (Mostly the slot holds this buffer already: a new
+        // reference to it, made and dropped at once, was two writes of its
+        // count by every thread that makes slots of it, `card_steps`'s
+        // 11,000 a frame on eight threads; `VICTORY_KEEP_SAME=0`: as before.)
+        if crate::toggled!("VICTORY_KEEP_SAME") {
+            self.keep_ref(index, holds.then_some(buffer));
+        } else {
+            self.keep(index, holds.then(|| buffer.clone()));
+        }
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

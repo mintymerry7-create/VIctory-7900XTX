@@ -8062,7 +8062,10 @@ impl Batch {
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut due = Vec::new();
-        let mut touches = Vec::new();
+        // (Thousands of steps a submission: grown one by one, the vector was
+        // moved a dozen times.)
+        let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+        let mut touches = Vec::with_capacity(steps + parts.len());
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 touches.push(Touch::Part);

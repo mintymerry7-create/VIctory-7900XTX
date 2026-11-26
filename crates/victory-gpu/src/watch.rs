@@ -1613,7 +1613,53 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_lock() {
         return g;
     }
-    waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()))
+    waited(3, || {
+        if guards_spin() {
+            if let Some(g) = guards_spun() {
+                return g;
+            }
+        }
+        GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+    })
+}
+
+/// Whether a thread that finds the guards' lock taken stays awake for a
+/// while before it sleeps (`VICTORY_GUARDS_SPIN=0`: sleeps at once, as before;
+/// `VICTORY_GUARDS_SPIN_US`, 50 unless given, is how long at most).
+///
+/// The lock is held for microseconds at a time (a change of protection, some
+/// bits), some 450 times a frame, by the refreshes' threads, the heaps' records
+/// and the title's write faults; but a thread that sleeps for it is woken 50 us
+/// and more after it is free, and the lock stays free meanwhile: 40 to 67 ms a
+/// frame of all threads' time went into waiting for it, and the submitting
+/// thread's refreshes went at the pace of the handovers (run m-base, profile
+/// prof: half of all refresh time was this wait).
+fn guards_spin() -> bool {
+    crate::toggled!("VICTORY_GUARDS_SPIN")
+}
+
+/// [`guards_spin`]'s wait: the lock if it was let go in time.
+fn guards_spun() -> Option<std::sync::MutexGuard<'static, Guards>> {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_GUARDS_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50)
+    });
+    let began = std::time::Instant::now();
+    let mut tries = 0u32;
+    loop {
+        for _ in 0..32 {
+            std::hint::spin_loop();
+        }
+        match GUARDS.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        tries += 1;
+        if tries.is_multiple_of(16) && began.elapsed().as_micros() as u64 >= most {
+            return None;
+        }
+    }
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
