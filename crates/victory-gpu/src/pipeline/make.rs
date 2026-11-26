@@ -61,6 +61,113 @@ fn left_out(shaders: &[Arc<Shader>]) -> bool {
         })
 }
 
+/// A book of the pipelines AMD's compiler (amdxc64.dll) crashed the run on
+/// (Isaac, RX 9060 XT): each pipeline being made has a file of its own in
+/// `<pipelines>/crash-book/making` while the driver compiles it. A file left
+/// there at the next start was in the driver when the run ended: its
+/// pipeline becomes a suspect, made alone afterwards (one suspect at a time);
+/// a suspect left there is put in `crashed.txt` and never made again (its
+/// draws are dropped). `VICTORY_CRASH_BOOK=0` turns the book off.
+mod crash_book {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    pub(super) struct Book {
+        making: PathBuf,
+        crashed: HashSet<String>,
+        suspects: Mutex<HashSet<String>>,
+        root: PathBuf,
+    }
+
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    fn lines(path: &std::path::Path) -> HashSet<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn append(path: &std::path::Path, line: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    pub(super) fn book() -> Option<&'static Book> {
+        static BOOK: OnceLock<Option<Book>> = OnceLock::new();
+        BOOK.get_or_init(|| {
+            if std::env::var_os("VICTORY_CRASH_BOOK").is_some_and(|v| v == "0") {
+                return None;
+            }
+            let root = super::super::library::folder()?.join("crash-book");
+            let making = root.join("making");
+            std::fs::create_dir_all(&making).ok()?;
+            let crashed_path = root.join("crashed.txt");
+            let suspects_path = root.join("suspects.txt");
+            let mut suspects = lines(&suspects_path);
+            for entry in std::fs::read_dir(&making).ok()?.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let what = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                if let Some(key) = name.strip_suffix(".suspect") {
+                    tracing::warn!(key, shaders = what.trim(), "crash book: a suspect was in the driver when the last run ended; never made again");
+                    append(&crashed_path, &format!("{key} {}", what.trim()));
+                    suspects.remove(key);
+                } else if suspects.insert(name.clone()) {
+                    tracing::warn!(key = name, shaders = what.trim(), "crash book: in the driver when the last run ended; made alone from now on");
+                }
+                let _ = std::fs::remove_file(entry.path());
+            }
+            let crashed = lines(&crashed_path);
+            suspects.retain(|k| !crashed.contains(k));
+            let _ = std::fs::write(&suspects_path, suspects.iter().map(|k| format!("{k}\n")).collect::<String>());
+            tracing::info!(crashed = crashed.len(), suspects = suspects.len(), "crash book of the driver's compiler");
+            Some(Book { making, crashed, suspects: Mutex::new(suspects), root })
+        })
+        .as_ref()
+    }
+
+    /// Held while the driver makes one pipeline; its file goes when dropped.
+    pub(super) struct Making {
+        file: PathBuf,
+        suspect: Option<String>,
+        _alone: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl Drop for Making {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+            if let (Some(key), Some(book)) = (self.suspect.take(), book()) {
+                let mut suspects = book.suspects.lock().unwrap_or_else(|e| e.into_inner());
+                suspects.remove(&key);
+                tracing::info!(key, "crash book: a suspect was made without a crash; cleared");
+                let _ = std::fs::write(
+                    book.root.join("suspects.txt"),
+                    suspects.iter().map(|k| format!("{k}\n")).collect::<String>(),
+                );
+            }
+        }
+    }
+
+    impl Book {
+        pub(super) fn crashed(&self, key: &str) -> bool {
+            self.crashed.contains(key)
+        }
+
+        pub(super) fn begin(&self, key: &str, shaders: &str) -> Making {
+            let suspect = self.suspects.lock().unwrap_or_else(|e| e.into_inner()).contains(key);
+            let alone = suspect.then(|| ALONE.lock().unwrap_or_else(|e| e.into_inner()));
+            let file = self.making.join(if suspect { format!("{key}.suspect") } else { key.to_owned() });
+            let _ = std::fs::write(&file, shaders);
+            Making { file, suspect: suspect.then(|| key.to_owned()), _alone: alone }
+        }
+    }
+}
+
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
 unsafe impl Send for Pending {}
@@ -94,7 +201,19 @@ impl Pending {
     fn make(&self) {
         self.made.get_or_init(|| {
             let began = Instant::now();
-            let made = if left_out(&self.shaders) { None } else { HostPipeline::new(&self.shaders, self.graphics.as_deref()) };
+            let made = if left_out(&self.shaders) {
+                None
+            } else if let Some(book) = crash_book::book() {
+                if book.crashed(&self.key) {
+                    tracing::warn!(shaders = %hashes(self), "crash book: left out, it crashed AMD's compiler before");
+                    None
+                } else {
+                    let _making = book.begin(&self.key, &hashes(self));
+                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                }
+            } else {
+                HostPipeline::new(&self.shaders, self.graphics.as_deref())
+            };
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
