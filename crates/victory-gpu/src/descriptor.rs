@@ -203,6 +203,32 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// [`SYNC_ROUNDS`]'s two counts, for those that wait awake ([`heap_spin`]).
+#[cfg(windows)]
+static SYNC_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the thread of the heaps' records stays awake a while for the next
+/// round, and a submission awake for its round to end, before they sleep
+/// (`VICTORY_HEAP_SPIN=0`: they sleep at once, as before). Each of a frame's
+/// sixteen submissions asks for a round and waits for it: two wakings of 50
+/// us and more each time, the second on the submitting thread (2 to 5 ms a
+/// frame "waiting for the heaps' records", run m-base).
+#[cfg(windows)]
+fn heap_spin() -> bool {
+    crate::toggled!("VICTORY_HEAP_SPIN")
+}
+
+/// Waits awake until `done` says so, `us` microseconds at most.
+#[cfg(windows)]
+fn spin_until(us: u64, done: impl Fn() -> bool) {
+    let began = std::time::Instant::now();
+    while !done() && (began.elapsed().as_micros() as u64) < us {
+        for _ in 0..16 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
@@ -224,13 +250,22 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             struct Over;
             impl Drop for Over {
                 fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                    let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    r.1 += 1;
+                    SYNC_COUNTS[1].store(r.1, std::sync::atomic::Ordering::Release);
+                    drop(r);
                     SYNC_ROUNDS.1.notify_all();
                 }
             }
             // Between the rounds asked for, while submissions come.
             let mut last = std::time::Instant::now();
             loop {
+                // A while awake first: the next submission's round comes
+                // within a millisecond more often than not.
+                if heap_spin() {
+                    use std::sync::atomic::Ordering::Acquire;
+                    spin_until(500, || SYNC_COUNTS[0].load(Acquire) != SYNC_COUNTS[1].load(Acquire));
+                }
                 let mut r = rounds();
                 let mut asked = r.0 != r.1;
                 while !asked {
@@ -265,6 +300,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     rounds.0 += 1;
     let mine = rounds.0;
+    SYNC_COUNTS[0].store(mine, std::sync::atomic::Ordering::Release);
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
     SyncedHeaps(Some(mine))
@@ -277,6 +313,10 @@ impl Drop for SyncedHeaps {
             return;
         };
         let began = std::time::Instant::now();
+        // Awake for it first ([`heap_spin`]): a few milliseconds at most.
+        if heap_spin() {
+            spin_until(3000, || SYNC_COUNTS[1].load(std::sync::atomic::Ordering::Acquire) >= mine);
+        }
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
