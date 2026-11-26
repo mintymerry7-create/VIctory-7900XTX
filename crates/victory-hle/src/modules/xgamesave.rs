@@ -304,7 +304,8 @@ fn commit(
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     step();
-    tracing::info!(container = name, shown = display, version = number, blobs = blobs.len(), "game save written");
+    let shown: &str = display;
+    tracing::info!(container = name, shown, version = number, blobs = blobs.len(), "game save written");
     Ok(())
 }
 
