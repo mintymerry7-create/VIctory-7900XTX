@@ -55,10 +55,30 @@ fn left_out(shaders: &[Arc<Shader>]) -> bool {
     let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
     let made = *MADE.get_or_init(|| on("VICTORY_RT_RESOLVE") || on("VICTORY_BVH_BUILDER"));
     let name: &[u8] = b"CS_RaytracingResolve";
-    !made
+    let resolve = !made
         && shaders.iter().any(|s| {
             s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name)
-        })
+        });
+    resolve || shaders.iter().any(|s| crashers().contains(&s.hash))
+}
+
+/// Shaders AMD's compiler crashes on (amdxc64.dll+0x861b9f, RX 9060 XT,
+/// driver of 2026-11): `VICTORY_LEAVE_OUT` (16-digit hashes, commas), by
+/// default compute f16876929fa64f9f, which ended runs of rorodev6 (25.11
+/// 20:08) and of this fork (26.11 09:42 and 09:56) at the same place, each
+/// time right after its translation; `VICTORY_LEAVE_OUT=none` makes it.
+fn crashers() -> &'static Vec<String> {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let value = std::env::var("VICTORY_LEAVE_OUT").unwrap_or_else(|_| "f16876929fa64f9f".to_owned());
+        let hashes: Vec<String> = value
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        tracing::info!(?hashes, "shaders left out for AMD's compiler (VICTORY_LEAVE_OUT)");
+        hashes
+    })
 }
 
 /// A book of the pipelines AMD's compiler (amdxc64.dll) crashed the run on
@@ -138,8 +158,10 @@ mod crash_book {
         _alone: Option<MutexGuard<'static, ()>>,
     }
 
-    impl Drop for Making {
-        fn drop(&mut self) {
+    impl Making {
+        /// The driver returned: the file goes (not in a `Drop`: a crash in
+        /// the driver unwinds through here and must leave the file behind).
+        pub(super) fn done(mut self) {
             let _ = std::fs::remove_file(&self.file);
             if let (Some(key), Some(book)) = (self.suspect.take(), book()) {
                 let mut suspects = book.suspects.lock().unwrap_or_else(|e| e.into_inner());
@@ -147,7 +169,8 @@ mod crash_book {
                 tracing::info!(key, "crash book: a suspect was made without a crash; cleared");
                 let _ = std::fs::write(
                     book.root.join("suspects.txt"),
-                    suspects.iter().map(|k| format!("{k}\n")).collect::<String>(),
+                    suspects.iter().map(|k| format!("{k}
+")).collect::<String>(),
                 );
             }
         }
@@ -163,6 +186,7 @@ mod crash_book {
             let alone = suspect.then(|| ALONE.lock().unwrap_or_else(|e| e.into_inner()));
             let file = self.making.join(if suspect { format!("{key}.suspect") } else { key.to_owned() });
             let _ = std::fs::write(&file, shaders);
+            tracing::debug!(key, shaders, suspect, "crash book: in the driver");
             Making { file, suspect: suspect.then(|| key.to_owned()), _alone: alone }
         }
     }
@@ -208,8 +232,10 @@ impl Pending {
                     tracing::warn!(shaders = %hashes(self), "crash book: left out, it crashed AMD's compiler before");
                     None
                 } else {
-                    let _making = book.begin(&self.key, &hashes(self));
-                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
+                    let making = book.begin(&self.key, &hashes(self));
+                    let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+                    making.done();
+                    made
                 }
             } else {
                 HostPipeline::new(&self.shaders, self.graphics.as_deref())
