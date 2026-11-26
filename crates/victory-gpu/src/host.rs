@@ -3144,6 +3144,12 @@ fn joins_asked() -> (usize, usize) {
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
+    // (`VICTORY_AB` naming `VICTORY_JOIN_MORE`: 32 parts and 128 lists in
+    // turn with what is set.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_JOIN_MORE") == Some(true) {
+        return (32, 128);
+    }
     (parts, lists)
 }
 

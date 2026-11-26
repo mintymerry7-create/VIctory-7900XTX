@@ -203,6 +203,24 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// A batch is under way ([`pool_spin`]: what helpers awake look at).
+    ready: std::sync::atomic::AtomicBool,
+}
+
+/// How long a helper with nothing to do stays awake for the next batch
+/// before it sleeps, in microseconds (`VICTORY_POOL_SPIN`, 100 unless given;
+/// 0: sleeps at once, as before). A helper that sleeps is woken 50 us and
+/// more after a batch is given, and batches come dozens of times a frame,
+/// each waited for by the submitting thread (the heaps' records, the title's
+/// bytes under flights' writes, the card steps' slots): the threads of
+/// `crate::shadow::wide` that stayed awake so took 2.2 ms off a frame
+/// (run ab-spin, `VICTORY_WIDE_SPIN`).
+fn pool_spin() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("VICTORY_POOL_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100));
+    #[cfg(feature = "diagnostics")]
+    let us = crate::ab::pick("VICTORY_POOL_SPIN").map_or(us, |on| if on { 100 } else { 0 });
+    us
 }
 
 struct State {
@@ -234,6 +252,7 @@ impl Pool {
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            ready: std::sync::atomic::AtomicBool::new(false),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -250,12 +269,30 @@ impl Pool {
     }
 
     fn help(&self) {
+        use std::sync::atomic::Ordering::Acquire;
         let mut state = self.state();
+        // Whether this helper has just stayed awake for the next batch.
+        let mut spun = false;
         loop {
             let Some((work, i)) = take(&mut state) else {
+                let us = pool_spin();
+                if us > 0 && !spun {
+                    drop(state);
+                    let began = std::time::Instant::now();
+                    while !self.ready.load(Acquire) && (began.elapsed().as_micros() as u64) < us {
+                        for _ in 0..16 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    spun = true;
+                    state = self.state();
+                    continue;
+                }
+                spun = false;
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
+            spun = false;
             state.running += 1;
             drop(state);
             let working = crate::timeline::span("a landing's job");
@@ -285,6 +322,7 @@ impl Pool {
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
         (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
         drop(state);
         if count > self.threads {
             self.more.notify_all();
@@ -300,6 +338,7 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        self.ready.store(false, std::sync::atomic::Ordering::Release);
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
