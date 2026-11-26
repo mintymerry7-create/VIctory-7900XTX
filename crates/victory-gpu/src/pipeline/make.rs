@@ -45,6 +45,22 @@ pub(crate) struct Pending {
     screen: bool,
 }
 
+/// Whether a pipeline is left out on this PC (Isaac, RX 9060 XT, RDNA4):
+/// the title's ray-tracing hit shaders (`CS_RaytracingResolve`, ~1,000
+/// compute programs) make AMD's compiler (amdxc64.dll) crash; with the
+/// structure builder off there is no hit to shade (as rorodev6 and klbf).
+/// `VICTORY_RT_RESOLVE=1` or `VICTORY_BVH_BUILDER=1` makes them.
+fn left_out(shaders: &[Arc<Shader>]) -> bool {
+    static MADE: OnceLock<bool> = OnceLock::new();
+    let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+    let made = *MADE.get_or_init(|| on("VICTORY_RT_RESOLVE") || on("VICTORY_BVH_BUILDER"));
+    let name: &[u8] = b"CS_RaytracingResolve";
+    !made
+        && shaders.iter().any(|s| {
+            s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name)
+        })
+}
+
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
 unsafe impl Send for Pending {}
@@ -78,7 +94,7 @@ impl Pending {
     fn make(&self) {
         self.made.get_or_init(|| {
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = if left_out(&self.shaders) { None } else { HostPipeline::new(&self.shaders, self.graphics.as_deref()) };
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
