@@ -1,3 +1,78 @@
+# VIctory for AMD RDNA4 (RX 9060 XT / 9070 series), 22–28 fps in the open world
+
+**Branch `rdna4-perf`** is a fork of [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), itself a fork of [VIctory](https://github.com/Marvisak/VIctory). It is tuned and measured on an **RX 9060 XT 16 GB + Ryzen 7 7800X3D**.
+
+> **No game files here.** You need your own dump of the game. Not affiliated with or endorsed by the game's developer or publisher.
+
+## Results (RX 9060 XT 16 GB, driver 32.0.32029.2010, Windows 11)
+
+| | real fps | shown with AMD frame generation |
+|---|---|---|
+| 26-minute free-roam session, median | **22.4** | **42** |
+| best seconds | 27–28 | up to 62 |
+
+Series S profile, FSR 4.1 (720p → 1080p), 1920×1080 window. No crash or device removal in the session.
+
+Full report, with every measurement: **https://github.com/avatarmanz/VIctory-7900XTX/issues/345**
+
+## What this fork adds
+
+- **Host from cool_fox** (codec_d): AMD FSR 4.1 upscaling (`VICTORY_FFX_DIR`) and AMD frame generation (`VICTORY_FRAMEGEN=1`), on avatarmanz's shader translator (faces and skin render right).
+- **AMD compiler crash fix** (`amdxc64.dll+0x861b9f` on RDNA4): compute shader `f16876929fa64f9f` is left out by default (`VICTORY_LEAVE_OUT`). A crash book (`VICTORY_CRASH_BOOK`) skips any pipeline that was compiling when the process died.
+- **CPU-side speed-ups**, measured with `VICTORY_AB` in one run (ms per frame):
+  - refresh helper threads stay awake between batches (`VICTORY_WIDE_SPIN`, 200 µs by default): **−3.3**
+  - `VICTORY_STORE_BESIDE=1`: **−2.0**
+  - build without the `diagnostics` feature: **−4.6**
+  - smaller items: constant slots made under one heaps' lock (`VICTORY_SLOTS_ONCE`, `VICTORY_KEEP_SAME`), presized per-submission tables (`VICTORY_BATCH_ROOM`)
+- **Experimental** (off or unchanged by default): `VICTORY_LANE_CORE=1` (a core to itself for the submitting thread), `VICTORY_HELPERS_HIGH`, `VICTORY_POOL_REST_MS` (reuse texture memory as soon as the card is done with it).
+
+## Quick start
+
+1. Build: install the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK, then run `cargo build --release --locked -p victory`.
+2. Get AMD's signed FidelityFX DLLs (the `signedbin` folder of the FidelityFX SDK release on GPUOpen) and point `VICTORY_FFX_DIR` at that folder.
+3. Set these variables, then run `target\release\victory.exe run --console series-s <dump>\game_scarlett_master.exe --execute`:
+
+```bat
+set VICTORY_AMBIENT_AIR=1.5
+set VICTORY_TEXTURE_NO_WAIT=1
+set VICTORY_RELAY=2
+set VICTORY_WIDE_BACK=1
+set VICTORY_CARD_REHASH_RUNS=1
+set VICTORY_JOIN_COPIES=1
+set VICTORY_INDIRECT_WINDOW=1
+set VICTORY_RELAY_COPY=1
+set VICTORY_CARD_STEPS=2
+set VICTORY_INDIRECT_BATCH=2
+set VICTORY_MAP_THREADS=1
+set VICTORY_CARD_AWAKE=1
+set VICTORY_SHOW_AFTER=1
+set VICTORY_AMBIENT=0.8
+set VICTORY_THIN=1
+set VICTORY_JOIN_PARTS=8
+set VICTORY_UPLOAD_AHEAD=1
+set VICTORY_LEVELS_ON_DEMAND=1
+set VICTORY_CARD_BUFFERS_MIN_MB=1
+set VICTORY_CARD_BUFFERS_MB=1024
+set VICTORY_ACTIVATE_RAYS=1
+set VICTORY_FFX_DIR=<folder with the signed FidelityFX DLLs>
+set VICTORY_FRAMEGEN=1
+set VICTORY_CARD_ROOM_FOR_TARGETS_MB=1500
+set VICTORY_STORE_BESIDE=1
+set VICTORY_GUARDS_SPIN=0
+```
+
+On a 16 GB card, **use Series S**. In Series X the card's memory fills up: 16–20 fps, and whole buildings render black.
+
+## Known issues
+
+- Some surfaces and patches turn black when the card is full (textures wait for room).
+- Occasional stretched triangles and a thin line across the screen.
+- Ray-traced reflections are missing (there is no BVH).
+
+Reports and patches are welcome, especially from other RDNA4 cards. License: GPL-3.0, as upstream; commits keep their authors (codec_d, PastiiJay, avatarmanz and others).
+
+---
+
 # VIctory on an RX 7900 XTX
 
 ## Run the codec_d Windows build
