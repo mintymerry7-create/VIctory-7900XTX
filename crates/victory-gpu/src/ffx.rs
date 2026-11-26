@@ -451,12 +451,9 @@ fn log_query(kind: u64, desc: *mut Header, r: ReturnCode) {
 }
 
 pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) -> ReturnCode {
-    let api = if simple_mode() {
-        None
-    } else {
-        let Some(api) = api() else { return ERROR };
-        Some(api)
-    };
+    if !simple_mode() && api().is_none() {
+        return ERROR;
+    }
     if context.is_null() || desc.is_null() {
         return ERROR_PARAMETER;
     }
@@ -469,6 +466,47 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
     // SAFETY: a description of this type.
     let mut d = unsafe { *desc.cast::<DispatchUpscale>() };
     let title_list = d.command_list as This;
+    if crate::list::host_list(title_list).is_some() {
+        return dispatch_on(context, d, title_list);
+    }
+    // A list whose calls are written down (`VICTORY_THIN`): the upscale is
+    // recorded when the stream gets to it, on the list of ours the calls
+    // are made on. The title's chain may be on its stack: not followed.
+    d.next = std::ptr::null_mut();
+    /// The description and context, moved to the thread that makes the
+    /// calls: the textures and context they name live until the list has
+    /// run (the title's to keep, as on the console).
+    struct Later(DispatchUpscale, usize);
+    // SAFETY: see above.
+    unsafe impl Send for Later {}
+    let later = Later(d, context as usize);
+    let deferred = crate::list::thin::defer(
+        title_list,
+        Box::new(move |back| {
+            let later = later;
+            let r = dispatch_on(later.1 as *mut *mut c_void, later.0, back);
+            if r != OK {
+                static FAILED: std::sync::Once = std::sync::Once::new();
+                FAILED.call_once(|| tracing::warn!(result = r, "ffx: a written-down upscale failed when its list was made"));
+            }
+        }),
+    );
+    if !deferred {
+        return ERROR_PARAMETER;
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!("ffx: upscales are recorded in their place in written-down lists (VICTORY_THIN)"));
+    OK
+}
+
+/// [`ffxDispatch`] on `title_list`, which has a host list behind it.
+fn dispatch_on(context: *mut *mut c_void, mut d: DispatchUpscale, title_list: This) -> ReturnCode {
+    let api = if simple_mode() {
+        None
+    } else {
+        let Some(api) = api() else { return ERROR };
+        Some(api)
+    };
     let Some(list) = crate::list::host_list(title_list) else {
         return ERROR_PARAMETER;
     };
